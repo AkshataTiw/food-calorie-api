@@ -28,12 +28,16 @@ app.add_middleware(
 )
 
 # =========================
-# LOAD MODELS
+# LOAD YOLO ONLY (lightest possible)
 # =========================
 print("🚀 Loading YOLO...")
-model_det = YOLO("best_new.pt")
+model_det = YOLO("best_new.pt", task="segment")
 
+# =========================
+# LOAD LIGHT FILES
+# =========================
 print("📊 Loading CSVs...")
+
 calib_df = pd.read_csv("calibration.csv")
 
 nutrition_df = pd.read_csv("nutrition.csv")
@@ -45,32 +49,24 @@ count_df["food"] = count_df["food"].str.lower().str.strip()
 count_weight_dict = dict(zip(count_df["food"], count_df["weight_per_item"]))
 
 # =========================
-# LOAD ML MODELS
+# 🔥 LAZY MODEL LOADING (KEY FIX)
 # =========================
-print("🤖 Loading ML models...")
+model_cache = {}
 
-model_dir = "models"
+def load_model(food):
+    if food not in model_cache:
+        try:
+            xgb = joblib.load(f"models/xgb_{food}.pkl")
+            rf = joblib.load(f"models/rf_{food}.pkl")
+            cols = joblib.load(f"models/cols_{food}.pkl")
 
-xgb_models = {}
-rf_models = {}
-cols_models = {}
+            model_cache[food] = (xgb, rf, cols)
 
-for file in os.listdir(model_dir):
-    path = os.path.join(model_dir, file)
+        except Exception as e:
+            print(f"❌ Model load failed for {food}: {e}")
+            return None
 
-    if file.startswith("xgb_"):
-        key = file.replace("xgb_", "").replace(".pkl", "")
-        xgb_models[key] = joblib.load(path)
-
-    elif file.startswith("rf_"):
-        key = file.replace("rf_", "").replace(".pkl", "")
-        rf_models[key] = joblib.load(path)
-
-    elif file.startswith("cols_"):
-        key = file.replace("cols_", "").replace(".pkl", "")
-        cols_models[key] = joblib.load(path)
-
-print("✅ Models Loaded:", list(rf_models.keys()))
+    return model_cache.get(food)
 
 # =========================
 # ROOT
@@ -85,7 +81,7 @@ def home():
 @app.post("/predict")
 async def predict(file: UploadFile = File(...)):
 
-    # ✅ FIXED IMAGE READING (CRITICAL)
+    # ✅ FIXED IMAGE READING
     file_bytes = await file.read()
     np_arr = np.frombuffer(file_bytes, np.uint8)
     image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
@@ -103,7 +99,6 @@ async def predict(file: UploadFile = File(...)):
 
         masks = r.masks.data.cpu().numpy()
         classes = r.boxes.cls.cpu().numpy()
-        boxes = r.boxes.xyxy.cpu().numpy()
         confs = r.boxes.conf.cpu().numpy()
 
         for i in range(len(masks)):
@@ -138,23 +133,25 @@ async def predict(file: UploadFile = File(...)):
             conf = float(confs[i])
 
             # =========================
-            # COUNT BASED ITEMS
+            # COUNT BASED
             # =========================
             if food in count_weight_dict:
                 count_items[food] = count_items.get(food, 0) + 1
                 continue
 
             # =========================
-            # REGRESSION
+            # LAZY LOAD MODEL
             # =========================
-            if food not in xgb_models or food not in rf_models or food not in cols_models:
+            model_data = load_model(food)
+
+            if model_data is None:
                 continue
 
-            xgb = xgb_models[food]
-            rf = rf_models[food]
-            cols = cols_models[food]
+            xgb, rf, cols = model_data
 
-            # ===== FEATURE EXTRACTION =====
+            # =========================
+            # FEATURE EXTRACTION
+            # =========================
             area_ratio = mask_area / (bbox_area + 1e-6)
             aspect_ratio = width / (height + 1e-6)
             solidity = mask_area / (convex_area + 1e-6)
@@ -188,7 +185,9 @@ async def predict(file: UploadFile = File(...)):
             pred_rf = np.exp(rf.predict(features)[0]) - 1
             pred = 0.5 * pred_xgb + 0.5 * pred_rf
 
-            # ===== CALIBRATION =====
+            # =========================
+            # CALIBRATION
+            # =========================
             row = calib_df[calib_df["food"] == food]
             if len(row) > 0:
                 pred = row["a"].values[0] * pred + row["b"].values[0]
@@ -208,7 +207,7 @@ async def predict(file: UploadFile = File(...)):
             count += 1
 
     # =========================
-    # FINAL COUNT-BASED ITEMS
+    # FINAL COUNT BASED ITEMS
     # =========================
     for food, cnt in count_items.items():
         weight_per_item = count_weight_dict[food]
