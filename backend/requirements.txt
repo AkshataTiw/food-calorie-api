@@ -1,0 +1,12 @@
+fastapi
+uvicorn
+python-multipart
+pillow
+numpy
+pandas
+scikit-learn
+ultralytics
+joblib
+opencv-python-headless
+scikit-image
+xgboost
